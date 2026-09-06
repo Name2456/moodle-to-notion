@@ -13,7 +13,10 @@ import re
 import json
 import time
 import requests
+import urllib3
 from datetime import datetime, timezone
+
+urllib3.disable_warnings()
 
 # === Configuration ===
 MOODLE_URL = os.environ.get("MOODLE_URL", "https://166005.logineonrw-lms.de").rstrip("/")
@@ -21,7 +24,7 @@ MOODLE_USERNAME = os.environ["MOODLE_USERNAME"]
 MOODLE_PASSWORD = os.environ["MOODLE_PASSWORD"]
 NOTION_TOKEN = os.environ["NOTION_TOKEN"]
 NOTION_DATABASE_ID = os.environ["NOTION_DATABASE_ID"]
-NOTION_VERSION = "2022-06-28"
+NOTION_VERSION = "2025-09-03"  # Updated: File Upload API requires newer version
 MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB per file
 RATE_LIMIT_SEC = 0.4
 BODY_MAX_CHARS = 2000
@@ -128,8 +131,14 @@ def download_moodle_file(token, file_url):
     if "token=" not in url:
         sep = "&" if "?" in url else "?"
         url = url + sep + "token=" + token
-    resp = requests.get(url, timeout=60)
+    print("    Downloading: " + url[:120] + "...")
+    resp = requests.get(url, timeout=60, verify=False)
     content_type = resp.headers.get("Content-Type", "application/octet-stream")
+    print("    Response: " + str(resp.status_code) + " | Type: " + content_type + " | Size: " + str(len(resp.content)) + " bytes")
+    if resp.status_code != 200:
+        raise Exception("HTTP " + str(resp.status_code) + ": " + resp.text[:200])
+    if "text/html" in content_type:
+        raise Exception("Got HTML instead of file (likely login redirect): " + resp.text[:200])
     return resp.content, content_type
 
 
@@ -182,6 +191,9 @@ def query_existing_pages():
 
 def upload_file_to_notion(filename, content, content_type):
     """Upload a file to Notion via File Upload API"""
+    print("    Uploading to Notion: " + filename + " (" + str(len(content)) + " bytes, " + content_type + ")")
+
+    # Step 1: Create file upload
     resp = notion_request(
         "POST",
         "https://api.notion.com/v1/file_uploads",
@@ -192,10 +204,12 @@ def upload_file_to_notion(filename, content, content_type):
         },
     )
     if resp.status_code != 200:
-        print("  WARNING: file upload create: " + str(resp.status_code) + " " + resp.text[:100])
+        print("    WARNING: file upload create failed: " + str(resp.status_code) + " " + resp.text[:200])
         return None
     upload_id = resp.json()["id"]
+    print("    File upload created: " + str(upload_id))
 
+    # Step 2: Send file contents (multipart/form-data, no JSON content-type)
     resp = requests.post(
         "https://api.notion.com/v1/file_uploads/" + upload_id + "/send",
         headers={
@@ -206,22 +220,28 @@ def upload_file_to_notion(filename, content, content_type):
         timeout=60,
     )
     if resp.status_code != 200:
-        print("  WARNING: file upload send: " + str(resp.status_code) + " " + resp.text[:100])
+        print("    WARNING: file upload send failed: " + str(resp.status_code) + " " + resp.text[:200])
         return None
+    print("    File sent, waiting for processing...")
 
+    # Step 3: Poll for upload completion
     for _ in range(10):
         time.sleep(1)
         resp = notion_request(
             "GET",
             "https://api.notion.com/v1/file_uploads/" + upload_id,
         )
+        if resp.status_code != 200:
+            print("    WARNING: status check failed: " + str(resp.status_code) + " " + resp.text[:200])
+            return None
         status = resp.json().get("status")
+        print("    Upload status: " + str(status))
         if status == "uploaded":
             return upload_id
         elif status == "failed":
-            print("  WARNING: file upload failed")
+            print("    WARNING: file upload failed")
             return None
-    print("  WARNING: file upload timed out")
+    print("    WARNING: file upload timed out")
     return None
 
 
@@ -243,7 +263,7 @@ def create_notion_page(name, kurs, typ, datum=None, frist=None,
     if url:
         properties["URL"] = {"url": url}
     if file_upload_id:
-        properties["Anhang"] = {"files": [{"name": name[:200], "file_upload_id": file_upload_id}]}
+        properties["Anhang"] = {"files": [{"type": "file_upload", "file_upload": {"id": file_upload_id}, "name": name[:200]}]}
 
     body = {"parent": {"database_id": NOTION_DATABASE_ID}, "properties": properties}
 
@@ -355,9 +375,13 @@ def process_module(token, module, course_name, existing_ids, assignments_map):
             try:
                 file_data, content_type = download_moodle_file(token, file_url)
                 file_upload_id = upload_file_to_notion(filename, file_data, content_type)
+                if file_upload_id:
+                    print("  + Anhang uploaded: " + filename)
+                else:
+                    print("  WARNING: no attachment for: " + filename)
                 time.sleep(RATE_LIMIT_SEC)
             except Exception as e:
-                print("  WARNING: download " + filename + ": " + str(e))
+                print("  WARNING: download/upload " + filename + ": " + str(e))
             success = create_notion_page(
                 name=filename,
                 kurs=course_name,
@@ -370,7 +394,7 @@ def process_module(token, module, course_name, existing_ids, assignments_map):
                 content_text=None,
             )
             if success:
-                print("  + Datei: " + filename)
+                print("  + Datei: " + filename + (" [mit Anhang]" if file_upload_id else " [ohne Anhang]"))
             time.sleep(RATE_LIMIT_SEC)
     else:
         success = create_notion_page(
@@ -392,6 +416,7 @@ def process_module(token, module, course_name, existing_ids, assignments_map):
 def main():
     print("=== Moodle to Notion Sync ===")
     print("Time: " + datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    print("Notion API version: " + NOTION_VERSION)
 
     token = get_moodle_token()
     user_id = get_user_id(token)
