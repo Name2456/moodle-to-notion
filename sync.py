@@ -168,7 +168,7 @@ def query_existing_pages(data_source_id):
 
 def upload_file_to_notion(filename, content, content_type):
     print("    Uploading to Notion: " + filename + " (" + str(len(content)) + " bytes, " + content_type + ")")
-    resp = notion_request("POST", "https://api.notion.com/v1/file_uploads", json={"mode": "upload", "filename": filename, "content_type": content_type})
+    resp = notion_request("POST", "https://api.notion.com/v1/file_uploads", json={"mode": "single_part", "filename": filename, "content_type": content_type})
     if resp.status_code != 200:
         print("    WARNING: file upload create failed: " + str(resp.status_code) + " " + resp.text[:200])
         return None
