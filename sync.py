@@ -131,7 +131,6 @@ def notion_request(method, url, **kwargs):
     return resp
 
 def get_data_source_id():
-    """Fetch the data source ID for the database (required for API 2025-09-03+)."""
     resp = notion_request("GET", "https://api.notion.com/v1/databases/" + NOTION_DATABASE_ID)
     if resp.status_code != 200:
         raise Exception("Failed to get database info: " + str(resp.status_code) + " " + resp.text[:200])
@@ -207,7 +206,7 @@ def create_notion_page(name, kurs, typ, data_source_id, datum=None, frist=None, 
         properties["Anhang"] = {"files": [{"type": "file_upload", "file_upload": {"id": file_upload_id}, "name": name[:200]}]}
     body = {"parent": {"data_source_id": data_source_id}, "properties": properties}
     if content_text:
-        body["children"] = [{"object": "block", "type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "text": {"content": content_text[:BODY_MAX_CHARS]}}]}}]}
+        body["children"] = [{"object": "block", "type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "text": {"content": content_text[:BODY_MAX_CHARS]}}]}}]
     resp = notion_request("POST", "https://api.notion.com/v1/pages", json=body)
     if resp.status_code != 200:
         print("  WARNING: create page: " + str(resp.status_code) + " " + resp.text[:200])
