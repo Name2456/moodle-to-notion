@@ -5,6 +5,7 @@ Fetches course content (files, links, texts, assignments) from Moodle
 and syncs them to a Notion database.
 
 Uses incremental sync: only new items are added, existing ones are kept.
+Only syncs courses listed in COURSE_NAMES.
 """
 
 import os
@@ -25,7 +26,7 @@ MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB per file
 RATE_LIMIT_SEC = 0.4
 BODY_MAX_CHARS = 2000
 
-# Course name overrides (by course ID)
+# Course name overrides (by course ID) - ONLY these courses are synced
 COURSE_NAMES = {
     "31": "Gk Philosophie (Sl) Q1",
     "600": "Sowi GK2 (Hs)",
@@ -141,7 +142,6 @@ def notion_headers():
         "Content-Type": "application/json",
     }
 
-
 def notion_request(method, url, **kwargs):
     """Make a Notion API request with rate-limit retry"""
     for attempt in range(3):
@@ -182,7 +182,6 @@ def query_existing_pages():
 
 def upload_file_to_notion(filename, content, content_type):
     """Upload a file to Notion via File Upload API"""
-    # Step 1: Create file upload
     resp = notion_request(
         "POST",
         "https://api.notion.com/v1/file_uploads",
@@ -197,7 +196,6 @@ def upload_file_to_notion(filename, content, content_type):
         return None
     upload_id = resp.json()["id"]
 
-    # Step 2: Send file contents (no JSON content-type!)
     resp = requests.post(
         "https://api.notion.com/v1/file_uploads/" + upload_id + "/send",
         headers={
@@ -211,7 +209,6 @@ def upload_file_to_notion(filename, content, content_type):
         print("  WARNING: file upload send: " + str(resp.status_code) + " " + resp.text[:100])
         return None
 
-    # Step 3: Poll for completion
     for _ in range(10):
         time.sleep(1)
         resp = notion_request(
@@ -250,7 +247,6 @@ def create_notion_page(name, kurs, typ, datum=None, frist=None,
 
     body = {"parent": {"database_id": NOTION_DATABASE_ID}, "properties": properties}
 
-    # Add content text as page body
     if content_text:
         body["children"] = [
             {
@@ -288,15 +284,14 @@ def process_module(token, module, course_name, existing_ids, assignments_map):
 
     moodle_id_base = module.get("modname", "") + "_" + mod_id
     if moodle_id_base in existing_ids:
-        return  # Skip existing
+        return
 
     name = module.get("name", "Unbenannt")
     mod_type = module.get("modname", "")
     visible = module.get("visible", 1)
     if visible == 0:
-        return  # Skip hidden modules
+        return
 
-    # Determine type
     typ = "Text"
     if mod_type in ("resource", "folder"):
         typ = "Datei"
@@ -307,23 +302,19 @@ def process_module(token, module, course_name, existing_ids, assignments_map):
     elif mod_type in ("page", "text", "label"):
         typ = "Text"
 
-    # Get URL if available
     url = module.get("url", "")
 
-    # Get due date for assignments
     frist = None
     if mod_type == "assign" and mod_id in assignments_map:
         due = assignments_map[mod_id].get("duedate", 0)
         if due:
             frist = datetime.fromtimestamp(due, tz=timezone.utc).strftime("%Y-%m-%d")
 
-    # Get content date
     added = module.get("added", 0)
     datum = None
     if added:
         datum = datetime.fromtimestamp(int(added), tz=timezone.utc).strftime("%Y-%m-%d")
 
-    # Get content text
     content_text = None
     if mod_type == "assign" and mod_id in assignments_map:
         intro = assignments_map[mod_id].get("intro", "")
@@ -334,7 +325,6 @@ def process_module(token, module, course_name, existing_ids, assignments_map):
         if desc:
             content_text = re.sub(r'<[^>]+>', '', desc)[:BODY_MAX_CHARS]
 
-    # Handle files
     contents = module.get("contents", [])
     file_items = []
     if contents:
@@ -357,7 +347,6 @@ def process_module(token, module, course_name, existing_ids, assignments_map):
                     content_text = c.get("content", "")
 
     if file_items:
-        # Create one page per file
         for filename, file_url in file_items:
             file_moodle_id = moodle_id_base + "_" + filename
             if file_moodle_id in existing_ids:
@@ -384,7 +373,6 @@ def process_module(token, module, course_name, existing_ids, assignments_map):
                 print("  + Datei: " + filename)
             time.sleep(RATE_LIMIT_SEC)
     else:
-        # Create one page for non-file modules
         success = create_notion_page(
             name=name,
             kurs=course_name,
@@ -405,32 +393,35 @@ def main():
     print("=== Moodle to Notion Sync ===")
     print("Time: " + datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
-    # Get Moodle token
     token = get_moodle_token()
     user_id = get_user_id(token)
     print("User ID: " + str(user_id))
 
-    # Get courses
-    courses = get_courses(token, user_id)
-    print("Courses: " + str(len(courses)))
+    all_courses = get_courses(token, user_id)
+    print("Total enrolled courses: " + str(len(all_courses)))
 
-    # Filter to configured courses
-    course_ids = []
-    for c in courses:
+    # FILTER: Only sync courses listed in COURSE_NAMES
+    courses = []
+    for c in all_courses:
         cid = str(c.get("id", ""))
-        name = COURSE_NAMES.get(cid, c.get("fullname", "Course " + cid))
-        print("  - " + name + " (ID: " + cid + ")")
-        course_ids.append(cid)
+        if cid in COURSE_NAMES:
+            print("  + SYNC: " + COURSE_NAMES[cid] + " (ID: " + cid + ")")
+            courses.append(c)
+        else:
+            print("  - SKIP: " + c.get("fullname", "Course " + cid) + " (ID: " + cid + ")")
 
-    # Get assignments for all courses
+    print("Courses to sync: " + str(len(courses)))
+    if not courses:
+        print("No configured courses found. Exiting.")
+        return
+
+    course_ids = [str(c.get("id", "")) for c in courses]
     assignments_map = get_assignments(token, course_ids)
 
-    # Query existing Notion pages for deduplication
     print("Querying existing Notion pages...")
     existing_ids = query_existing_pages()
     print("Existing items: " + str(len(existing_ids)))
 
-    # Process each course
     for c in courses:
         cid = str(c.get("id", ""))
         course_name = COURSE_NAMES.get(cid, c.get("fullname", "Course " + cid))
