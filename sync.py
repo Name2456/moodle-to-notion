@@ -282,8 +282,9 @@ def process_module(token, module, course_name, existing_ids, assignments_map, da
                 if file_url:
                     file_items.append((filename, file_url))
             elif ctype == "url":
-                if not url:
-                    url = c.get("fileurl", "")
+                external_url = c.get("fileurl", "")
+                if external_url:
+                    url = external_url
             elif ctype == "text":
                 if not content_text:
                     content_text = c.get("content", "")
