@@ -100,7 +100,10 @@ def get_assignments(token, course_ids):
         return {}
 
 def download_moodle_file(token, file_url):
-    url = file_url.replace("/pluginfile.php/", "/webservice/pluginfile.php/")
+    if "/webservice/pluginfile.php/" in file_url:
+        url = file_url
+    else:
+        url = file_url.replace("/pluginfile.php/", "/webservice/pluginfile.php/")
     if "token=" not in url:
         sep = "&" if "?" in url else "?"
         url = url + sep + "token=" + token
