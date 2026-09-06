@@ -5,7 +5,8 @@ Fetches course content (files, links, texts, assignments) from Moodle
 and syncs them to a Notion database.
 
 Uses incremental sync: only new items are added, existing ones are kept.
-Only syncs courses listed in COURSE_NAMES.
+Uses a blacklist: all courses are synced except those in BLOCKED_COURSE_IDS.
+New courses are automatically included.
 """
 
 import os
@@ -29,9 +30,20 @@ MAX_FILE_SIZE = 5 * 1024 * 1024
 RATE_LIMIT_SEC = 0.4
 BODY_MAX_CHARS = 2000
 
-COURSE_NAMES = {
-    "31": "Gk Philosophie (Sl) Q1",
-    "600": "Sowi GK2 (Hs)",
+# Blacklist of old/irrelevant course IDs. Everything NOT in this set gets synced.
+# New courses you get enrolled in will automatically be included.
+BLOCKED_COURSE_IDS = {
+    "500",   # Hebräischkurs EF 2025
+    "370",   # 10 Deutsch (Je)
+    "245",   # 9a Deutsch (Sn)
+    "326",   # 9a Englisch (Ca)
+    "111",   # 10a Latein (Wa)
+    "519",   # Gk Chinesisch EPh (Ca)
+    "518",   # Gk Sozialwissenschaften EPh (Mü)
+    "359",   # alt - 10a Politik (Hg)
+    "151",   # GK Geschichte (Si) Eph
+    "458",   # 10 Physik (Lp)
+    "125",   # 10 Kathol. Religionslehre (Wa)
 }
 
 # === Moodle API ===
@@ -313,14 +325,15 @@ def main():
     courses = []
     for c in all_courses:
         cid = str(c.get("id", ""))
-        if cid in COURSE_NAMES:
-            print("  + SYNC: " + COURSE_NAMES[cid] + " (ID: " + cid + ")")
-            courses.append(c)
+        course_name = c.get("fullname", "Course " + cid)
+        if cid in BLOCKED_COURSE_IDS:
+            print("  - SKIP (blacklisted): " + course_name + " (ID: " + cid + ")")
         else:
-            print("  - SKIP: " + c.get("fullname", "Course " + cid) + " (ID: " + cid + ")")
+            print("  + SYNC: " + course_name + " (ID: " + cid + ")")
+            courses.append(c)
     print("Courses to sync: " + str(len(courses)))
     if not courses:
-        print("No configured courses found. Exiting.")
+        print("No courses to sync. Exiting.")
         return
     course_ids = [str(c.get("id", "")) for c in courses]
     assignments_map = get_assignments(token, course_ids)
@@ -330,7 +343,7 @@ def main():
     print("Existing items: " + str(len(existing_ids)))
     for c in courses:
         cid = str(c.get("id", ""))
-        course_name = COURSE_NAMES.get(cid, c.get("fullname", "Course " + cid))
+        course_name = c.get("fullname", "Course " + cid)
         print("\nProcessing: " + course_name)
         sections = get_course_contents(token, cid)
         for section in sections:
