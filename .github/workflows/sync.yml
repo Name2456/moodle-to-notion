@@ -4,6 +4,8 @@ on:
   schedule:
     # Run 3x daily on weekdays: 8:17, 12:17, 16:17 CET (6:17,10:17,14:17 UTC)
     - cron: '17 6,10,14 * * 1-5'
+    # Backup trigger 20 min later in case first is delayed/skipped
+    - cron: '37 6,10,14 * * 1-5'
   workflow_dispatch:
 
 jobs:
