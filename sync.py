@@ -7,6 +7,7 @@ and syncs them to a Notion database.
 Uses incremental sync: only new items are added, existing ones are kept.
 Uses a blacklist: all courses are synced except those in BLOCKED_COURSE_IDS.
 New courses are automatically included.
+Items with "Ignorieren" checkbox checked are skipped (not re-created).
 """
 
 import os
@@ -156,8 +157,18 @@ def get_data_source_id():
     print("Data source ID: " + ds_id)
     return ds_id
 
+def ensure_ignorieren_property(ds_id):
+    try:
+        resp = notion_request("GET", "https://api.notion.com/v1/data_sources/" + ds_id)
+        if resp.status_code == 200 and "Ignorieren" not in resp.json().get("properties", {}):
+            print("  Adding 'Ignorieren' property...")
+            notion_request("PATCH", "https://api.notion.com/v1/data_sources/" + ds_id, json={"properties": {"Ignorieren": {"checkbox": {}}}})
+    except Exception as e:
+        print("  WARNING ensure Ignorieren: " + str(e))
+
 def query_existing_pages(data_source_id):
     moodle_ids = set()
+    ignored_ids = set()
     has_more = True
     start_cursor = None
     while has_more:
@@ -167,16 +178,21 @@ def query_existing_pages(data_source_id):
         resp = notion_request("POST", "https://api.notion.com/v1/data_sources/" + data_source_id + "/query", json=body)
         if resp.status_code != 200:
             print("  WARNING: query failed: " + str(resp.status_code) + " " + resp.text[:200])
-            return moodle_ids
+            return moodle_ids, ignored_ids
         data = resp.json()
         for page in data.get("results", []):
+            mid = None
             prop = page.get("properties", {}).get("Moodle ID", {})
             for t in prop.get("rich_text", []):
                 if t.get("plain_text"):
-                    moodle_ids.add(t["plain_text"])
+                    mid = t["plain_text"]
+                    moodle_ids.add(mid)
+                    break
+            if mid and page.get("properties", {}).get("Ignorieren", {}).get("checkbox", False):
+                ignored_ids.add(mid)
         has_more = data.get("has_more", False)
         start_cursor = data.get("next_cursor")
-    return moodle_ids
+    return moodle_ids, ignored_ids
 
 def upload_file_to_notion(filename, content, content_type):
     print("    Uploading to Notion: " + filename + " (" + str(len(content)) + " bytes, " + content_type + ")")
@@ -231,11 +247,13 @@ def create_notion_page(name, kurs, typ, data_source_id, datum=None, frist=None, 
 def sanitize_filename(name):
     return re.sub(r'[<>:"/\\|?*]', '_', name)[:200]
 
-def process_module(token, module, course_name, existing_ids, assignments_map, data_source_id):
+def process_module(token, module, course_name, existing_ids, ignored_ids, assignments_map, data_source_id):
     mod_id = str(module.get("id", ""))
     if not mod_id:
         return
     moodle_id_base = module.get("modname", "") + "_" + mod_id
+    if moodle_id_base in ignored_ids:
+        return
     if moodle_id_base in existing_ids:
         return
     name = module.get("name", "Unbenannt")
@@ -291,6 +309,8 @@ def process_module(token, module, course_name, existing_ids, assignments_map, da
     if file_items:
         for filename, file_url in file_items:
             file_moodle_id = moodle_id_base + "_" + filename
+            if file_moodle_id in ignored_ids:
+                continue
             if file_moodle_id in existing_ids:
                 continue
             file_upload_id = None
@@ -339,9 +359,10 @@ def main():
     course_ids = [str(c.get("id", "")) for c in courses]
     assignments_map = get_assignments(token, course_ids)
     data_source_id = get_data_source_id()
+    ensure_ignorieren_property(data_source_id)
     print("Querying existing Notion pages...")
-    existing_ids = query_existing_pages(data_source_id)
-    print("Existing items: " + str(len(existing_ids)))
+    existing_ids, ignored_ids = query_existing_pages(data_source_id)
+    print("Existing items: " + str(len(existing_ids)) + ", ignored: " + str(len(ignored_ids)))
     for c in courses:
         cid = str(c.get("id", ""))
         course_name = c.get("fullname", "Course " + cid)
@@ -352,7 +373,7 @@ def main():
             modules = section.get("modules", [])
             print("  Section: " + section_name + " (" + str(len(modules)) + " modules)")
             for module in modules:
-                process_module(token, module, course_name, existing_ids, assignments_map, data_source_id)
+                process_module(token, module, course_name, existing_ids, ignored_ids, assignments_map, data_source_id)
     print("\n=== Sync complete ===")
 
 if __name__ == "__main__":
