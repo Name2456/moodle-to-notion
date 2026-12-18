@@ -1,11 +1,9 @@
 name: Moodle to Notion Sync
 
 on:
-  schedule:
-    # Mo-Fr 3x täglich: 8:17, 12:17, 16:17 Uhr MESZ (6:17, 10:17, 14:17 UTC)
-    - cron: '17 6,10,14 * * 1-5'
-    # Backup-Trigger 20 Minuten später, falls der erste verzögert/übersprungen wird
-    - cron: '37 6,10,14 * * 1-5'
+  # Gestartet vom Cloudflare Worker "schul-sync" (Mo–Fr 8:00, 12:00, 16:00 deutscher Zeit),
+  # Code: https://github.com/Name2456/untis-to-notion/blob/main/trigger-worker/worker.js
+  # Kein schedule: GitHubs Zeitplan kommt oft Stunden zu spät.
   workflow_dispatch:
 
 permissions:
@@ -20,10 +18,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
