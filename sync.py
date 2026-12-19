@@ -232,7 +232,7 @@ def backfill_page(existing_entry, kurs, datum, frist, stats):
         props["Datum"] = {"date": {"start": datum}}
     if frist and not existing_entry.get("frist"):
         props["Frist"] = {"date": {"start": frist}}
-    if kurs and existing_entry.get("kurs") != kurs:
+    if kurs and (existing_entry.get("kurs") or "").strip() != kurs:
         props["Kurs"] = {"select": {"name": kurs}}
     if not props:
         return
