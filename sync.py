@@ -17,6 +17,7 @@ import time
 import requests
 import urllib3
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 urllib3.disable_warnings()
 
@@ -46,6 +47,28 @@ BLOCKED_COURSE_IDS = {
     "458",   # 10 Physik (Lp)
     "125",   # 10 Kathol. Religionslehre (Wa)
 }
+
+BERLIN = ZoneInfo("Europe/Berlin")
+
+def ts_to_date(ts):
+    """Unix-Zeitstempel -> YYYY-MM-DD in deutscher Zeit (None bei 0/leer)."""
+    try:
+        ts = int(ts or 0)
+    except (TypeError, ValueError):
+        return None
+    if ts <= 0:
+        return None
+    return datetime.fromtimestamp(ts, tz=BERLIN).strftime("%Y-%m-%d")
+
+def module_date(module, key):
+    """Datum aus module['dates'] (z. B. dataid 'duedate'), wie Moodle es seit 3.11 liefert."""
+    for d in module.get("dates", []) or []:
+        if d.get("dataid") == key:
+            return ts_to_date(d.get("timestamp"))
+    return None
+
+def file_date(content):
+    return ts_to_date(content.get("timecreated")) or ts_to_date(content.get("timemodified"))
 
 # === Moodle API ===
 
@@ -120,7 +143,7 @@ def download_moodle_file(token, file_url):
     if "token=" not in url:
         sep = "&" if "?" in url else "?"
         url = url + sep + "token=" + token
-    print("    Downloading: " + url[:120] + "...")
+    # Die URL enthält den Moodle-Token: nie ins (öffentliche) Log schreiben.
     resp = requests.get(url, timeout=60, verify=False)
     content_type = resp.headers.get("Content-Type", "application/octet-stream")
     print("    Response: " + str(resp.status_code) + " | Type: " + content_type + " | Size: " + str(len(resp.content)) + " bytes")
@@ -167,7 +190,8 @@ def ensure_ignorieren_property(ds_id):
         print("  WARNING ensure Ignorieren: " + str(e))
 
 def query_existing_pages(data_source_id):
-    moodle_ids = set()
+    """Liefert {Moodle ID: {page_id, datum, frist, kurs}} und die Menge der ignorierten IDs."""
+    existing = {}
     ignored_ids = set()
     has_more = True
     start_cursor = None
@@ -178,24 +202,50 @@ def query_existing_pages(data_source_id):
         resp = notion_request("POST", "https://api.notion.com/v1/data_sources/" + data_source_id + "/query", json=body)
         if resp.status_code != 200:
             print("  WARNING: query failed: " + str(resp.status_code) + " " + resp.text[:200])
-            return moodle_ids, ignored_ids
+            return existing, ignored_ids
         data = resp.json()
         for page in data.get("results", []):
+            props = page.get("properties", {})
             mid = None
-            prop = page.get("properties", {}).get("Moodle ID", {})
-            for t in prop.get("rich_text", []):
+            for t in props.get("Moodle ID", {}).get("rich_text", []):
                 if t.get("plain_text"):
                     mid = t["plain_text"]
-                    moodle_ids.add(mid)
                     break
-            if mid and page.get("properties", {}).get("Ignorieren", {}).get("checkbox", False):
+            if not mid:
+                continue
+            existing[mid] = {
+                "page_id": page["id"],
+                "datum": (props.get("Datum", {}).get("date") or {}).get("start"),
+                "frist": (props.get("Frist", {}).get("date") or {}).get("start"),
+                "kurs": (props.get("Kurs", {}).get("select") or {}).get("name"),
+            }
+            if props.get("Ignorieren", {}).get("checkbox", False):
                 ignored_ids.add(mid)
         has_more = data.get("has_more", False)
         start_cursor = data.get("next_cursor")
-    return moodle_ids, ignored_ids
+    return existing, ignored_ids
+
+def backfill_page(existing_entry, kurs, datum, frist, stats):
+    """Ergänzt fehlendes Datum/Frist und vereinheitlicht den Kursnamen bei schon vorhandenen Seiten."""
+    props = {}
+    if datum and not existing_entry.get("datum"):
+        props["Datum"] = {"date": {"start": datum}}
+    if frist and not existing_entry.get("frist"):
+        props["Frist"] = {"date": {"start": frist}}
+    if kurs and existing_entry.get("kurs") != kurs:
+        props["Kurs"] = {"select": {"name": kurs}}
+    if not props:
+        return
+    resp = notion_request("PATCH", "https://api.notion.com/v1/pages/" + existing_entry["page_id"], json={"properties": props})
+    if resp.status_code == 200:
+        stats["updated"] += 1
+    else:
+        stats["update_failed"] += 1
+        print("  WARNING: update page: " + str(resp.status_code) + " " + resp.text[:200])
+    time.sleep(RATE_LIMIT_SEC)
 
 def upload_file_to_notion(filename, content, content_type):
-    print("    Uploading to Notion: " + filename + " (" + str(len(content)) + " bytes, " + content_type + ")")
+    print("    Uploading to Notion (" + str(len(content)) + " bytes, " + content_type + ")")
     resp = notion_request("POST", "https://api.notion.com/v1/file_uploads", json={"mode": "single_part", "filename": filename, "content_type": content_type})
     if resp.status_code != 200:
         print("    WARNING: file upload create failed: " + str(resp.status_code) + " " + resp.text[:200])
@@ -247,19 +297,15 @@ def create_notion_page(name, kurs, typ, data_source_id, datum=None, frist=None, 
 def sanitize_filename(name):
     return re.sub(r'[<>:"/\\|?*]', '_', name)[:200]
 
-def process_module(token, module, course_name, existing_ids, ignored_ids, assignments_map, data_source_id):
+def process_module(token, module, course_name, existing, ignored_ids, assignments_map, data_source_id, stats):
     mod_id = str(module.get("id", ""))
     if not mod_id:
         return
-    moodle_id_base = module.get("modname", "") + "_" + mod_id
-    if moodle_id_base in ignored_ids:
-        return
-    if moodle_id_base in existing_ids:
-        return
-    name = module.get("name", "Unbenannt")
-    mod_type = module.get("modname", "")
     if module.get("visible", 1) == 0:
         return
+    moodle_id_base = module.get("modname", "") + "_" + mod_id
+    name = module.get("name", "Unbenannt")
+    mod_type = module.get("modname", "")
     typ = "Text"
     if mod_type in ("resource", "folder"):
         typ = "Datei"
@@ -270,12 +316,15 @@ def process_module(token, module, course_name, existing_ids, ignored_ids, assign
     url = module.get("url", "")
     frist = None
     if mod_type == "assign" and mod_id in assignments_map:
-        due = assignments_map[mod_id].get("duedate", 0)
-        if due:
-            frist = datetime.fromtimestamp(due, tz=timezone.utc).strftime("%Y-%m-%d")
-    datum = None
-    if module.get("added", 0):
-        datum = datetime.fromtimestamp(int(module.get("added")), tz=timezone.utc).strftime("%Y-%m-%d")
+        frist = ts_to_date(assignments_map[mod_id].get("duedate", 0))
+    if not frist:
+        frist = module_date(module, "duedate")
+    contents = module.get("contents", []) or []
+    file_dates = [file_date(c) for c in contents if c.get("type") == "file" and file_date(c)]
+    datum = (min(file_dates) if file_dates else None) \
+        or ts_to_date((module.get("contentsinfo") or {}).get("lastmodified")) \
+        or module_date(module, "allowsubmissionsfromdate") \
+        or module_date(module, "timeopen")
     content_text = None
     if mod_type == "assign" and mod_id in assignments_map:
         intro = assignments_map[mod_id].get("intro", "")
@@ -285,53 +334,53 @@ def process_module(token, module, course_name, existing_ids, ignored_ids, assign
         desc = module.get("description", "")
         if desc:
             content_text = re.sub(r'<[^>]+>', '', desc)[:BODY_MAX_CHARS]
-    contents = module.get("contents", [])
     file_items = []
-    if contents:
-        for c in contents:
-            ctype = c.get("type", "")
-            if ctype == "file":
-                file_url = c.get("fileurl", "")
-                filename = sanitize_filename(c.get("filename", name))
-                file_size = c.get("filesize", 0)
-                if file_size > MAX_FILE_SIZE:
-                    print("  SKIP large file: " + filename + " (" + str(file_size) + " bytes)")
-                    continue
-                if file_url:
-                    file_items.append((filename, file_url))
-            elif ctype == "url":
-                external_url = c.get("fileurl", "")
-                if external_url:
-                    url = external_url
-            elif ctype == "text":
-                if not content_text:
-                    content_text = c.get("content", "")
+    for c in contents:
+        ctype = c.get("type", "")
+        if ctype == "file":
+            file_url = c.get("fileurl", "")
+            filename = sanitize_filename(c.get("filename", name))
+            file_size = c.get("filesize", 0)
+            if file_size > MAX_FILE_SIZE:
+                print("  SKIP large file (" + str(file_size) + " bytes)")
+                continue
+            if file_url:
+                file_items.append((filename, file_url, file_date(c) or datum))
+        elif ctype == "url":
+            external_url = c.get("fileurl", "")
+            if external_url:
+                url = external_url
+        elif ctype == "text":
+            if not content_text:
+                content_text = c.get("content", "")
     if file_items:
-        for filename, file_url in file_items:
+        for filename, file_url, f_datum in file_items:
             file_moodle_id = moodle_id_base + "_" + filename
             if file_moodle_id in ignored_ids:
                 continue
-            if file_moodle_id in existing_ids:
+            if file_moodle_id in existing:
+                backfill_page(existing[file_moodle_id], course_name, f_datum, frist, stats)
                 continue
             file_upload_id = None
             try:
                 file_data, content_type = download_moodle_file(token, file_url)
                 file_upload_id = upload_file_to_notion(filename, file_data, content_type)
-                if file_upload_id:
-                    print("  + Anhang uploaded: " + filename)
-                else:
-                    print("  WARNING: no attachment for: " + filename)
+                if not file_upload_id:
+                    print("  WARNING: no attachment for new file")
                 time.sleep(RATE_LIMIT_SEC)
             except Exception as e:
-                print("  WARNING: download/upload " + filename + ": " + str(e))
-            success = create_notion_page(name=filename, kurs=course_name, typ="Datei", data_source_id=data_source_id, datum=datum, frist=frist, file_upload_id=file_upload_id, moodle_id=file_moodle_id)
-            if success:
-                print("  + Datei: " + filename + (" [mit Anhang]" if file_upload_id else " [ohne Anhang]"))
+                print("  WARNING: download/upload failed: " + str(e)[:200])
+            if create_notion_page(name=filename, kurs=course_name, typ="Datei", data_source_id=data_source_id, datum=f_datum, frist=frist, file_upload_id=file_upload_id, moodle_id=file_moodle_id):
+                stats["created"] += 1
             time.sleep(RATE_LIMIT_SEC)
     else:
-        success = create_notion_page(name=name, kurs=course_name, typ=typ, data_source_id=data_source_id, datum=datum, frist=frist, url=url if url else None, moodle_id=moodle_id_base, content_text=content_text)
-        if success:
-            print("  + " + typ + ": " + name)
+        if moodle_id_base in ignored_ids:
+            return
+        if moodle_id_base in existing:
+            backfill_page(existing[moodle_id_base], course_name, datum, frist, stats)
+            return
+        if create_notion_page(name=name, kurs=course_name, typ=typ, data_source_id=data_source_id, datum=datum, frist=frist, url=url if url else None, moodle_id=moodle_id_base, content_text=content_text):
+            stats["created"] += 1
         time.sleep(RATE_LIMIT_SEC)
 
 def main():
@@ -361,11 +410,12 @@ def main():
     data_source_id = get_data_source_id()
     ensure_ignorieren_property(data_source_id)
     print("Querying existing Notion pages...")
-    existing_ids, ignored_ids = query_existing_pages(data_source_id)
-    print("Existing items: " + str(len(existing_ids)) + ", ignored: " + str(len(ignored_ids)))
+    existing, ignored_ids = query_existing_pages(data_source_id)
+    print("Existing items: " + str(len(existing)) + ", ignored: " + str(len(ignored_ids)))
+    stats = {"created": 0, "updated": 0, "update_failed": 0}
     for c in courses:
         cid = str(c.get("id", ""))
-        course_name = c.get("fullname", "Course " + cid)
+        course_name = c.get("fullname", "Course " + cid).strip()
         print("\nProcessing: " + course_name)
         sections = get_course_contents(token, cid)
         for section in sections:
@@ -373,8 +423,9 @@ def main():
             modules = section.get("modules", [])
             print("  Section: " + section_name + " (" + str(len(modules)) + " modules)")
             for module in modules:
-                process_module(token, module, course_name, existing_ids, ignored_ids, assignments_map, data_source_id)
-    print("\n=== Sync complete ===")
+                process_module(token, module, course_name, existing, ignored_ids, assignments_map, data_source_id, stats)
+    print("\nNeu angelegt: " + str(stats["created"]) + ", ergänzt: " + str(stats["updated"]) + ", Fehler beim Ergänzen: " + str(stats["update_failed"]))
+    print("=== Sync complete ===")
 
 if __name__ == "__main__":
     main()
